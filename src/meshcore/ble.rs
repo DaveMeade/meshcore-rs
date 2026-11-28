@@ -167,6 +167,8 @@ impl MeshCore {
     /// The adapter's known peripherals are checked before a scan starts, since
     /// one the host has already seen may not be reported as discovered again.
     async fn find_peripheral(target_name_or_mac: &str) -> crate::Result<Peripheral> {
+        const PERIPHERAL_SCAN_TIMEOUT: Duration = Duration::from_secs(6);
+
         let manager = Manager::new()
             .await
             .map_err(|e| Error::connection(format!("Failed to create BLE manager: {}", e)))?;
@@ -200,14 +202,22 @@ impl MeshCore {
             .map_err(|e| Error::connection(format!("Failed to start BLE scan: {}", e)))?;
 
         let target_peripheral: Option<Peripheral> = {
-            let timeout = tokio::time::timeout(Duration::from_secs(2), async {
+            let timeout = tokio::time::timeout(PERIPHERAL_SCAN_TIMEOUT, async {
                 while let Some(event) = events.next().await {
-                    if let CentralEvent::DeviceDiscovered(id) = event {
-                        if let Ok(peripheral) = adapter.peripheral(&id).await {
-                            let props = peripheral.properties().await.ok().flatten();
-                            if is_target(&id.to_string(), props, target_name_or_mac) {
-                                return Some(peripheral);
-                            }
+                    // Not just DeviceDiscovered: a peripheral the host already
+                    // knows about announces itself through these instead.
+                    let id = match &event {
+                        CentralEvent::DeviceDiscovered(id)
+                        | CentralEvent::DeviceUpdated(id)
+                        | CentralEvent::ServicesAdvertisement { id, .. }
+                        | CentralEvent::RssiUpdate { id, .. } => Some(id.clone()),
+                        _ => None,
+                    };
+                    let Some(id) = id else { continue };
+                    if let Ok(peripheral) = adapter.peripheral(&id).await {
+                        let props = peripheral.properties().await.ok().flatten();
+                        if is_target(&id.to_string(), props, target_name_or_mac) {
+                            return Some(peripheral);
                         }
                     }
                 }
